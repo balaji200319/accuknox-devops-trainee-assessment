@@ -1,0 +1,39 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wisecow-ingress
+  namespace: wisecow
+  labels:
+    app.kubernetes.io/name: wisecow
+    app.kubernetes.io/instance: wisecow
+    app.kubernetes.io/component: web
+    app.kubernetes.io/part-of: wisecow-app
+    app.kubernetes.io/managed-by: kubectl
+  annotations:
+    # Enforce HTTP -> HTTPS redirection on ingress-nginx
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    # Automated TLS via cert-manager (comment out if using a manually created TLS secret)
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    # Backend timeouts suited for sequential netcat request handling
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "30"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        # Replace with your real DNS domain pointing to the Ingress external IP
+        - wisecow.example.com
+      secretName: wisecow-tls-secret
+  rules:
+    - host: wisecow.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: wisecow-service
+                port:
+                  number: 80

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wisecow-config
+  namespace: wisecow
+  labels:
+    app.kubernetes.io/name: wisecow
+    app.kubernetes.io/instance: wisecow
+    app.kubernetes.io/part-of: wisecow-app
+    app.kubernetes.io/managed-by: kubectl
+data:
+  APP_NAME: "wisecow"
+  SRVPORT: "4499"
+  APP_ENVIRONMENT: "production"
+  APP_DESCRIPTION: "Wisecow HTTP fortune and cowsay web server"

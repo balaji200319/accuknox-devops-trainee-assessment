@@ -1,0 +1,41 @@
+# Version control and IDE files
+.git
+.gitignore
+.gitattributes
+.github
+.vscode
+.idea
+
+# Documentation and non-runtime directories
+docs
+kubernetes
+scripts
+tests
+logs
+README.md
+requirements.txt
+*.md
+
+# Secrets, certificates, and environment files
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+kubeconfig*
+tls-secret.yaml
+
+# Python artifacts
+__pycache__
+*.py[cod]
+.pytest_cache
+.venv
+venv
+
+# OS files and temporary artifacts
+.DS_Store
+Thumbs.db
+*.log
+response

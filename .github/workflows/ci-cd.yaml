@@ -1,0 +1,265 @@
+name: Wisecow CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  K8S_NAMESPACE: wisecow
+  K8S_DEPLOYMENT: wisecow-deployment
+  K8S_CONTAINER: wisecow
+
+jobs:
+  validate:
+    name: Validate Scripts, Tests & Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate Wisecow shell script syntax
+        run: bash -n wisecow.sh
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate Python script compilation
+        run: python -m py_compile scripts/system_health_monitor.py scripts/application_health_checker.py
+
+      - name: Run unit tests
+        run: pytest -v tests/
+
+      - name: Validate Kubernetes YAML syntax
+        run: |
+          python - <<'EOF'
+          import pathlib, sys, yaml
+
+          k8s_dir = pathlib.Path("kubernetes")
+          yaml_files = sorted(k8s_dir.glob("*.yaml"))
+          if not yaml_files:
+              print("ERROR: No Kubernetes YAML files found", file=sys.stderr)
+              sys.exit(1)
+
+          for path in yaml_files:
+              docs = list(yaml.safe_load_all(path.read_text(encoding="utf-8")))
+              if not docs:
+                  print(f"ERROR: Empty YAML file: {path}", file=sys.stderr)
+                  sys.exit(1)
+              for doc in docs:
+                  if not isinstance(doc, dict):
+                      print(f"ERROR: Invalid manifest object in {path}", file=sys.stderr)
+                      sys.exit(1)
+                  for key in ("apiVersion", "kind", "metadata"):
+                      if key not in doc:
+                          print(f"ERROR: Missing '{key}' in {path}", file=sys.stderr)
+                          sys.exit(1)
+              print(f"VALID YAML: {path}")
+          EOF
+
+      - name: Validate Kubernetes schemas with kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp kubeconform
+          /tmp/kubeconform -strict -summary -ignore-missing-schemas kubernetes/*.yaml
+
+  build-and-push:
+    name: Build, Test & Push Docker Image
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.image.outputs.image_ref }}
+      image_name: ${{ steps.image.outputs.image_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Derive lowercase GHCR image name
+        id: image
+        env:
+          REPO_NAME: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          LOWER_REPO=$(echo "${REPO_NAME}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_NAME="${REGISTRY}/${LOWER_REPO}"
+          IMAGE_REF="${IMAGE_NAME}:${SHA}"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+          echo "Image Name: ${IMAGE_NAME}"
+          echo "Image Ref:  ${IMAGE_REF}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata and tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.image_name }}
+          tags: |
+            type=sha,prefix=,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build Docker image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: wisecow:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container smoke test
+        run: |
+          docker run -d --name wisecow-smoke -p 4499:4499 wisecow:ci-test
+          trap 'docker rm -f wisecow-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 15); do
+            if nc -z 127.0.0.1 4499; then
+              break
+            fi
+            sleep 1
+          done
+
+          USER_ID=$(docker exec wisecow-smoke id -u)
+          echo "Container UID: ${USER_ID}"
+          test "${USER_ID}" != "0"
+
+          RESPONSE=$(printf 'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | nc -w 5 127.0.0.1 4499)
+          echo "${RESPONSE}"
+          echo "${RESPONSE}" | grep -q "HTTP/1.1 200"
+          echo "${RESPONSE}" | grep -q "<pre>"
+          echo "Docker container smoke test passed."
+
+      - name: Build and push Docker image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  deploy-kubernetes:
+    name: Deploy to Kubernetes (Optional CD)
+    needs: build-and-push
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_REF: ${{ needs.build-and-push.outputs.image_ref }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check if KUBECONFIG secret is configured
+        id: check_k8s
+        env:
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
+        run: |
+          if [ -n "${KUBECONFIG_DATA}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Kubernetes Deployment Skipped"
+              echo "No \`KUBECONFIG\` GitHub Secret is configured, so automated deployment was safely skipped."
+              echo "To enable Continuous Deployment, add a base64-encoded kubeconfig as the \`KUBECONFIG\` repository secret."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "KUBECONFIG secret not set; skipping Kubernetes deployment."
+          fi
+
+      - name: Set up kubectl
+        if: steps.check_k8s.outputs.enabled == 'true'
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure kubeconfig
+        if: steps.check_k8s.outputs.enabled == 'true'
+        env:
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
+        run: |
+          KUBECONFIG_PATH="${RUNNER_TEMP}/kubeconfig"
+          if echo "${KUBECONFIG_DATA}" | grep -q "apiVersion:"; then
+            printf '%s\n' "${KUBECONFIG_DATA}" > "${KUBECONFIG_PATH}"
+          else
+            echo "${KUBECONFIG_DATA}" | base64 --decode > "${KUBECONFIG_PATH}"
+          fi
+          chmod 600 "${KUBECONFIG_PATH}"
+          echo "KUBECONFIG=${KUBECONFIG_PATH}" >> "$GITHUB_ENV"
+
+      - name: Apply manifests and roll out new image
+        if: steps.check_k8s.outputs.enabled == 'true'
+        id: deploy
+        run: |
+          kubectl cluster-info
+          kubectl apply -f kubernetes/namespace.yaml
+          kubectl apply -f kubernetes/configmap.yaml
+          kubectl apply -f kubernetes/deployment.yaml
+          kubectl apply -f kubernetes/service.yaml
+          kubectl apply -f kubernetes/ingress.yaml
+
+          kubectl set image "deployment/${K8S_DEPLOYMENT}" \
+            "${K8S_CONTAINER}=${IMAGE_REF}" \
+            -n "${K8S_NAMESPACE}"
+
+          kubectl rollout status "deployment/${K8S_DEPLOYMENT}" \
+            -n "${K8S_NAMESPACE}" \
+            --timeout=180s
+
+          kubectl get pods,svc,ingress -n "${K8S_NAMESPACE}"
+
+      - name: Report deployment status
+        if: always() && steps.check_k8s.outputs.enabled == 'true'
+        env:
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          if [ "${DEPLOY_OUTCOME}" = "success" ]; then
+            {
+              echo "### Kubernetes Deployment Succeeded"
+              echo "- Namespace: \`${K8S_NAMESPACE}\`"
+              echo "- Deployment: \`${K8S_DEPLOYMENT}\`"
+              echo "- Image: \`${IMAGE_REF}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Kubernetes Deployment Failed"
+              echo "Check pod events and rollout logs below."
+            } >> "$GITHUB_STEP_SUMMARY"
+            kubectl describe deployment "${K8S_DEPLOYMENT}" -n "${K8S_NAMESPACE}" || true
+            kubectl get pods -n "${K8S_NAMESPACE}" -o wide || true
+          fi
+
+      - name: Clean up temporary kubeconfig
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/kubeconfig"

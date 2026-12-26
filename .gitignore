@@ -1,0 +1,46 @@
+# Secrets and credentials - NEVER commit these
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.csr
+*.p12
+*.pfx
+kubeconfig
+kubeconfig*
+*.kubeconfig
+kubernetes/tls-secret.yaml
+secrets/
+
+# Logs and runtime files
+*.log
+logs/
+response
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Temporary build / local artifacts
+*.tar
+*.tgz
+tmp/
+temp/
